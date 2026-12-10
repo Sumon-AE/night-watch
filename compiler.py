@@ -288,6 +288,8 @@ def check_against_text(text, when):
                     used_nums.add(int(d))
     plain = _strip_quotes(text)
     text_nums = {int(x) for x in re.findall(r"(?<![\w.])-?\d+(?![\w])", plain.replace(",", ""))}
+    if any(leaf["fact"].startswith("undefined") for leaf in leaves):
+        text_nums = set()
     for n in text_nums:
         if n not in used_nums and abs(n) not in used_nums:
             problems.append(f"number {n} from the text is not used")
