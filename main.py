@@ -2,6 +2,8 @@
 import asyncio
 import json
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -10,7 +12,13 @@ import compiler
 from engine import (MONEY, MONEY_IN, MONEY_OUT, BadEvent, Ledger, ack, fingerprint, parse_ts, tsec,
                     validate_envelope, validate_fields)
 
-app = FastAPI(title="Night Watch")
+@asynccontextmanager
+async def lifespan(app):
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=64))
+    yield
+
+
+app = FastAPI(title="Night Watch", lifespan=lifespan)
 SESSIONS = {}
 RESPONSE_BUDGET = 7.0
 

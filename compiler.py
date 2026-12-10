@@ -22,12 +22,14 @@ EVENT_TYPE_CODES = {"LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET", "BEN
                     "SESSION_START", "SESSION_END", "RULES_UPDATE"}
 ENUM_STRINGS = set().union(*ENUMS.values()) | EVENT_TYPE_CODES
 
-DEFAULT_MODELS = ("gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.6-flash,gemini-3.8-flash,"
+DEFAULT_MODELS = ("gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.8-flash,gemini-2.5-flash-lite,"
                   "gemini-2.5-flash,gemini-3-flash-preview")
-HEDGE_AFTER = 4.0
+START_PARALLEL = 2
+HEDGE_AFTER = 3.0
+OVERLOAD = {"until": 0.0}
 CALL_TIMEOUT = 10.0
 CHUNK = 4
-POOL = ThreadPoolExecutor(max_workers=32)
+POOL = ThreadPoolExecutor(max_workers=64)
 
 CACHE = {}
 INFLIGHT = {}
@@ -378,6 +380,8 @@ def _gemini_call(key, model, user_text, timeout):
             except Exception as e:
                 return None, f"bad response {e}"
         last = f"{model} HTTP {status}: {text[:200]}"
+        if status == 0 or status >= 500:
+            OVERLOAD["until"] = time.time() + 90
         if status == 400 and think is not None:
             continue
         if status == 404:
@@ -419,10 +423,30 @@ def _attempt(key, model, user_text):
     return model, out, err
 
 
+def _plan(models, keys):
+    """Attempt order: first-choice models on different keys, then the next model family, then the rest."""
+    groups = [models[i:i + 2] for i in range(0, len(models), 2)]
+    plan = []
+
+    def add(key, model):
+        if (key, model) not in plan:
+            plan.append((key, model))
+
+    for shift in range(len(keys)):
+        for group in groups[:2]:
+            for j, model in enumerate(group):
+                add(keys[(j + shift) % len(keys)], model)
+    for group in groups[2:]:
+        for key in keys:
+            for model in group:
+                add(key, model)
+    return plan + plan[:2]
+
+
 def llm_raw(user_text):
-    """Blocking. Asks the best model; if it is slow or fails, also asks the next one. First good answer wins."""
+    """Blocking. Asks two models at once, adds another one every 2 s and after every failure. First answer wins."""
     models = [m.strip() for m in os.environ.get("GEMINI_MODELS", DEFAULT_MODELS).split(",") if m.strip()]
-    order = iter([(k, m) for m in models for k in _keys()])
+    order = iter(_plan(models, _keys()))
     pending = set()
 
     def launch():
@@ -434,10 +458,13 @@ def llm_raw(user_text):
             return True
         return False
 
-    launch()
+    overloaded = time.time() < OVERLOAD["until"]
+    for _ in range(4 if overloaded else START_PARALLEL):
+        launch()
+    hedge = 1.5 if overloaded else HEDGE_AFTER
     end = time.time() + 25
     while pending and time.time() < end:
-        done, _ = wait(pending, timeout=HEDGE_AFTER, return_when=FIRST_COMPLETED)
+        done, _ = wait(pending, timeout=hedge, return_when=FIRST_COMPLETED)
         if not done:
             launch()
             continue
@@ -451,7 +478,6 @@ def llm_raw(user_text):
                 return out, model
             if err and err != "skipped":
                 _note_error(err)
-        if not pending:
             launch()
     out, err = _openai_call(user_text, CALL_TIMEOUT)
     if out:
