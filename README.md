@@ -45,11 +45,11 @@ Environment variables: `GEMINI_API_KEY` (optional: `GEMINI_API_KEYS` for extra k
 Python, FastAPI, Uvicorn, Google Gemini API (rule-text translation). State is kept in memory.
 
 ## AI tools used
-- AI coding assistant: **Claude (Anthropic)** — helped design and write the code and tests.
+- AI coding assistant: **Claude (Anthropic)** — helped with coding.
 - Runtime AI: **Google Gemini API** (Flash-Lite and Flash models) — translates the English rule texts;
   **Groq** (Llama 3.3 70B) as an optional backup.
 
 ## Credits
 - [FastAPI](https://fastapi.tiangolo.com/) (MIT License) and [Uvicorn](https://www.uvicorn.org/) (BSD License).
 - Python standard library only otherwise; hosted on Render.
-- Team SA: Md. Rakibul Hasan Sumon (lead), Mst. Ariba Khanam Ety — BUET.
+- Team SA: Md. Rakibul Hasan Sumon (lead), Mst. Ariba Khanam Ety.
