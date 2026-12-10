@@ -6,6 +6,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from engine import BUILTINS, ENUMS, EVENT_FIELDS, FEATURES
 
@@ -21,12 +22,22 @@ EVENT_TYPE_CODES = {"LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET", "BEN
                     "SESSION_START", "SESSION_END", "RULES_UPDATE"}
 ENUM_STRINGS = set().union(*ENUMS.values()) | EVENT_TYPE_CODES
 
-DEFAULT_MODELS = "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-2.5-flash,gemini-2.5-flash-lite,gemini-3-flash-preview"
+DEFAULT_MODELS = ("gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.6-flash,gemini-3.8-flash,"
+                  "gemini-2.5-flash,gemini-3-flash-preview")
+HEDGE_AFTER = 4.0
+CALL_TIMEOUT = 10.0
+CHUNK = 4
+POOL = ThreadPoolExecutor(max_workers=32)
 
 CACHE = {}
 INFLIGHT = {}
 MODEL_STATE = {}
-STATS = {"calls": 0, "ok": 0, "fail": 0, "last_error": None, "last_model": None, "last_ms": None}
+STATS = {"calls": 0, "ok": 0, "fail": 0, "last_error": None, "last_model": None, "last_ms": None, "errors": []}
+
+
+def _note_error(err):
+    STATS["errors"] = (STATS["errors"] + [f"{time.strftime('%H:%M:%S')} {err}"])[-12:]
+    print("[llm]", err, flush=True)
 
 SYSTEM_PROMPT = r"""
 You translate a bank risk desk's spoken English fraud rules into an exact JSON rule language.
@@ -204,9 +215,9 @@ def parse_outcome(text):
     if len(reasons) == 1:
         res["reason"] = reasons.pop()
     res["freeze"] = bool(re.search(r"\bfreez\w*\s+(the|this|that|their|its)\s+account", t))
-    if re.search(r"further rules|any more rules|no more rules|other rules", t):
+    if re.search(r"further rules|any more rules|no more rules|(n't|not|no)\s+(check\w*\s+)?(any\s+)?other rules", t):
         res["stop"] = True
-    elif re.search(r"\bkeep\w*\s+check\w*|\bthe rest\b|\bcontinue\w*\s+check\w*", t):
+    elif re.search(r"\bkeep\w*\s+check\w*|\bthe rest\b|\bcontinue\w*\s+(check|evaluat)\w*", t):
         res["stop"] = False
     return res
 
@@ -337,8 +348,12 @@ def _http_post(url, headers, body, timeout):
 THINKING_OPTIONS = [{"thinkingLevel": "minimal"}, {"thinkingLevel": "low"}, {"thinkingBudget": 0}, None]
 
 
+def _state(key, model):
+    return MODEL_STATE.setdefault(f"{model}#{key[-4:]}", {"dead": False, "cool": 0.0, "think": None})
+
+
 def _gemini_call(key, model, user_text, timeout):
-    state = MODEL_STATE.setdefault(model, {"dead": False, "cool": 0.0, "think": None})
+    state = _state(key, model)
     if state["dead"] or time.time() < state["cool"]:
         return None, "skipped"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -393,26 +408,57 @@ def _openai_call(user_text, timeout):
         return None, f"bad response {e}"
 
 
-def llm_raw(user_text, timeout=12.0):
-    """Blocking: tries every configured model until one answers. Returns (text, model)."""
-    keys = [k.strip() for k in re.split(r"[,\s]+", os.environ.get("GEMINI_API_KEY", "") + "," +
-                                        os.environ.get("GEMINI_API_KEYS", "")) if k.strip()]
+def _keys():
+    raw = os.environ.get("GEMINI_API_KEY", "") + "," + os.environ.get("GEMINI_API_KEYS", "")
+    return list(dict.fromkeys(k.strip() for k in re.split(r"[,\s]+", raw) if k.strip()))
+
+
+def _attempt(key, model, user_text):
+    STATS["calls"] += 1
+    out, err = _gemini_call(key, model, user_text, CALL_TIMEOUT)
+    return model, out, err
+
+
+def llm_raw(user_text):
+    """Blocking. Asks the best model; if it is slow or fails, also asks the next one. First good answer wins."""
     models = [m.strip() for m in os.environ.get("GEMINI_MODELS", DEFAULT_MODELS).split(",") if m.strip()]
-    errors = []
-    for key in keys:
-        for model in models:
-            STATS["calls"] += 1
-            out, err = _gemini_call(key, model, user_text, timeout)
+    order = iter([(k, m) for m in models for k in _keys()])
+    pending = set()
+
+    def launch():
+        for key, model in order:
+            st = _state(key, model)
+            if st["dead"] or time.time() < st["cool"]:
+                continue
+            pending.add(POOL.submit(_attempt, key, model, user_text))
+            return True
+        return False
+
+    launch()
+    end = time.time() + 25
+    while pending and time.time() < end:
+        done, _ = wait(pending, timeout=HEDGE_AFTER, return_when=FIRST_COMPLETED)
+        if not done:
+            launch()
+            continue
+        for f in done:
+            pending.discard(f)
+            try:
+                model, out, err = f.result()
+            except Exception as e:
+                model, out, err = "?", None, repr(e)
             if out:
                 return out, model
             if err and err != "skipped":
-                errors.append(err)
-    out, err = _openai_call(user_text, timeout)
+                _note_error(err)
+        if not pending:
+            launch()
+    out, err = _openai_call(user_text, CALL_TIMEOUT)
     if out:
         return out, "openai-compat"
     if err != "not configured":
-        errors.append(err)
-    STATS["last_error"] = errors[-3:] if errors else "no LLM key configured"
+        _note_error(err)
+    STATS["last_error"] = STATS["errors"][-3:] or "no LLM key configured"
     return None, None
 
 
@@ -505,22 +551,26 @@ async def compile_texts(texts):
         else:
             todo.append(t)
     if todo:
-        fut = asyncio.ensure_future(asyncio.to_thread(compile_batch_blocking, todo))
-        for t in todo:
-            INFLIGHT[t] = fut
-        try:
-            done = await fut
-        except Exception as e:
-            print("[compile] error", repr(e), flush=True)
-            done = {}
-        finally:
-            for t in todo:
+        chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
+        futs = []
+        for chunk in chunks:
+            fut = asyncio.ensure_future(asyncio.to_thread(compile_batch_blocking, chunk))
+            futs.append(fut)
+            for t in chunk:
+                INFLIGHT[t] = fut
+        start = time.time()
+        results = await asyncio.gather(*futs, return_exceptions=True)
+        for chunk, done in zip(chunks, results):
+            for t in chunk:
                 INFLIGHT.pop(t, None)
-        for t, rule in done.items():
-            CACHE[t] = rule
-            result[t] = rule
-        print(f"[compile] {len(done)}/{len(todo)} rules compiled by {STATS['last_model']} in {STATS['last_ms']} ms",
-              flush=True)
+            if isinstance(done, Exception):
+                print("[compile] error", repr(done), flush=True)
+                continue
+            for t, rule in done.items():
+                CACHE[t] = rule
+                result[t] = rule
+        print(f"[compile] {sum(t in result for t in todo)}/{len(todo)} rules in {int((time.time() - start) * 1000)} ms "
+              f"({len(chunks)} call(s), last model {STATS['last_model']})", flush=True)
     for t, fut in waits:
         try:
             done = await asyncio.shield(fut)

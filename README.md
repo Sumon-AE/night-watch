@@ -17,7 +17,16 @@ Real-time fraud rule engine API for **Byte City – AI Hackathon, RUET CSE Fest 
   translates the condition using the full keyword table and the desk's conventions; the outcome
   (decision, reason, freeze, stop) is read deterministically from the fixed outcome words; numbers and quoted values
   are cross-checked against the text and the LLM is asked again if they don't match. Results are cached per text.
-  Compilation runs in the background so `SESSION_START` / `RULES_UPDATE` are acknowledged at once.
+  Compilation runs in the background so `SESSION_START` / `RULES_UPDATE` are acknowledged at once; a money event
+  waits for its ruleset at most ~7 s. Large rulesets are split into chunks compiled in parallel, and if a model is
+  slow (> 4 s) or fails, the next Gemini model is asked in parallel and the first valid answer is used.
+
+## Testing
+- The Night 0 practice set is replayed against the service (all 7 responses match exactly).
+- 120+ extra cases: validation errors, duplicates, payload mismatch, out-of-order and dropped events, stale copies,
+  30 concurrent requests on one account, holds and hourly hold capacity, analyst verdicts, freezes, internal
+  transfers, history features, a mid-night rules update, and several nights at once.
+- Read-only monitoring helper (not used by the grader): `GET /debug/stats`.
 
 ## Run locally
 ```
@@ -28,12 +37,16 @@ python -m uvicorn main:app --reload
 
 ## Deploy (Render)
 Build: `pip install -r requirements.txt` · Start: `uvicorn main:app --host 0.0.0.0 --port $PORT` ·
-Environment variable: `GEMINI_API_KEY` (never committed).
+Environment variables: `GEMINI_API_KEY` (and optionally `GEMINI_API_KEYS` for extra keys) — never committed.
 
 ## Tech stack
 Python, FastAPI, Uvicorn, Google Gemini API (rule-text translation). State is kept in memory.
 
-## AI usage / credits
+## AI tools used
 - AI coding assistant: **Claude (Anthropic)** — helped design and write the code and tests.
-- Runtime AI: **Google Gemini API** — translates the English rule texts.
+- Runtime AI: **Google Gemini API** (Gemini Flash-Lite models) — translates the English rule texts.
+
+## Credits
+- [FastAPI](https://fastapi.tiangolo.com/) (MIT License) and [Uvicorn](https://www.uvicorn.org/) (BSD License).
+- Python standard library only otherwise; hosted on Render.
 - Team SA: Md. Rakibul Hasan Sumon (lead), Mst. Ariba Khanam Ety — BUET.
