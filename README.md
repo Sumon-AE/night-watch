@@ -18,8 +18,10 @@ Real-time fraud rule engine API for **Byte City – AI Hackathon, RUET CSE Fest 
   (decision, reason, freeze, stop) is read deterministically from the fixed outcome words; numbers and quoted values
   are cross-checked against the text and the LLM is asked again if they don't match. Results are cached per text.
   Compilation runs in the background so `SESSION_START` / `RULES_UPDATE` are acknowledged at once; a money event
-  waits for its ruleset at most ~7 s. Large rulesets are split into chunks compiled in parallel, and if a model is
-  slow (> 4 s) or fails, the next Gemini model is asked in parallel and the first valid answer is used.
+  waits for its ruleset at most ~7 s. Large rulesets are split into chunks compiled in parallel. Two Gemini models
+  are asked at once (on different API keys); if they are slow or overloaded (HTTP 503), other model families are
+  raced in, and after an overload the service asks four models at once for 90 s. Groq (optional) is a last-resort
+  backup from a different provider. The first valid answer wins.
 
 ## Testing
 - The Night 0 practice set is replayed against the service (all 7 responses match exactly).
@@ -37,14 +39,15 @@ python -m uvicorn main:app --reload
 
 ## Deploy (Render)
 Build: `pip install -r requirements.txt` · Start: `uvicorn main:app --host 0.0.0.0 --port $PORT` ·
-Environment variables: `GEMINI_API_KEY` (and optionally `GEMINI_API_KEYS` for extra keys) — never committed.
+Environment variables: `GEMINI_API_KEY` (optional: `GEMINI_API_KEYS` for extra keys, `GROQ_API_KEY` for the backup provider) — never committed.
 
 ## Tech stack
 Python, FastAPI, Uvicorn, Google Gemini API (rule-text translation). State is kept in memory.
 
 ## AI tools used
 - AI coding assistant: **Claude (Anthropic)** — helped design and write the code and tests.
-- Runtime AI: **Google Gemini API** (Gemini Flash-Lite models) — translates the English rule texts.
+- Runtime AI: **Google Gemini API** (Flash-Lite and Flash models) — translates the English rule texts;
+  **Groq** (Llama 3.3 70B) as an optional backup.
 
 ## Credits
 - [FastAPI](https://fastapi.tiangolo.com/) (MIT License) and [Uvicorn](https://www.uvicorn.org/) (BSD License).

@@ -394,6 +394,31 @@ def _gemini_call(key, model, user_text, timeout):
     return None, last
 
 
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GROQ_MODELS = "llama-3.3-70b-versatile,openai/gpt-oss-120b"
+
+
+def _groq_call(model, user_text, timeout):
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    state = _state("groq", model)
+    if not key or state["dead"] or time.time() < state["cool"]:
+        return None, "skipped"
+    body = {"model": model, "temperature": 0, "max_tokens": 4096, "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_text}]}
+    status, text = _http_post(GROQ_URL, {"Content-Type": "application/json", "Authorization": "Bearer " + key},
+                              body, timeout)
+    if status == 200:
+        try:
+            return json.loads(text)["choices"][0]["message"]["content"], None
+        except Exception as e:
+            return None, f"groq {model} bad response {e}"
+    if status == 404:
+        state["dead"] = True
+    elif status in (401, 403, 413, 429):
+        state["cool"] = time.time() + 30
+    return None, f"groq {model} HTTP {status}: {text[:200]}"
+
+
 def _openai_call(user_text, timeout):
     base = os.environ.get("OPENAI_COMPAT_BASE_URL", "").rstrip("/")
     key = os.environ.get("OPENAI_COMPAT_API_KEY", "")
@@ -419,6 +444,9 @@ def _keys():
 
 def _attempt(key, model, user_text):
     STATS["calls"] += 1
+    if key == "groq":
+        out, err = _groq_call(model, user_text, CALL_TIMEOUT)
+        return "groq:" + model, out, err
     out, err = _gemini_call(key, model, user_text, CALL_TIMEOUT)
     return model, out, err
 
@@ -446,7 +474,11 @@ def _plan(models, keys):
 def llm_raw(user_text):
     """Blocking. Asks two models at once, adds another one every 2 s and after every failure. First answer wins."""
     models = [m.strip() for m in os.environ.get("GEMINI_MODELS", DEFAULT_MODELS).split(",") if m.strip()]
-    order = iter(_plan(models, _keys()))
+    plan = _plan(models, _keys())
+    if os.environ.get("GROQ_API_KEY", "").strip():
+        groq = [("groq", m.strip()) for m in os.environ.get("GROQ_MODELS", DEFAULT_GROQ_MODELS).split(",") if m.strip()]
+        plan = plan[:4] + groq[:1] + plan[4:] + groq[1:]
+    order = iter(plan)
     pending = set()
 
     def launch():
